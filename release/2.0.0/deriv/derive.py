@@ -7,18 +7,38 @@ separate, regenerable graph, together with a normad:DerivationActivity that
 states the non-monotonic assumptions the conclusions depend on.
 
   python deriv/derive.py <abox.ttl> [<cases.ttl> ...] -o out.ttl
+  python deriv/derive.py <abox.ttl> --split build/lease
+
+-o writes the whole derived graph. --split PREFIX writes it in three parts,
+each with its normad:DerivationActivity and the assumptions that part depends on:
+
+  PREFIX.deontic.ttl  action negations, deontic closure, Hohfeldian positions
+                      and norm-to-norm relations: what each norm entails by itself
+  PREFIX.ladder.ttl   the static prevalence ladder: levels and static cycles
+  PREFIX.cases.ttl    per case: statuses, levels, reach, cycles, weak permissions
+
+The three parts together are exactly the -o graph.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import rdflib
 from rdflib import Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, PROV, RDF, RDFS, XSD
+
+# rdflib 7.0.0 evaluates the nested FILTER NOT EXISTS of the rules wrongly
+# (05a then finds hundreds of false deontic equivalences). 7.1.0 to 7.6.0 give
+# identical results.
+if tuple(int(x) for x in rdflib.__version__.split(".")[:2] if x.isdigit()) < (7, 1):
+    sys.exit(f"[!] rdflib {rdflib.__version__} is not supported: the rule set needs rdflib 7.1 or "
+             f"later (7.0 evaluates nested FILTER NOT EXISTS wrongly). pip install 'rdflib>=7.1,<8'")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prevalence import APPLICABLE, DEFEATED, UNDECIDED, grounded, strata
@@ -33,7 +53,9 @@ ONTO = Path(os.environ.get("NORMA_ONTOLOGY_DIR")
 TBOX = ONTO / "norma-ontology-v2.ttl"
 MODULE = ONTO / "norma-o-deriv.ttl"
 RULES = Path(__file__).resolve().parent / "rules"
-RULE_SET_VERSION = "norma-derivation/1.0"
+# 1.1: a repeal stands once made; only a repealing norm not yet in force
+# repeals nothing (1.0 also let a later-superseded repealing norm revive it).
+RULE_SET_VERSION = "norma-derivation/1.1"
 
 STAGE12 = ["01-action-negation.rq", "01b-negation-symmetry.rq", "02a-closure-obligation.rq", "02b-closure-prohibition.rq",
            "02c-closure-permission.rq", "02d-closure-facultative.rq",
@@ -41,6 +63,22 @@ STAGE12 = ["01-action-negation.rq", "01b-negation-symmetry.rq", "02a-closure-obl
 
 
 SWRL = Namespace("http://www.w3.org/2003/11/swrl#")
+
+
+def _input_iris(path: Path) -> list:
+    """What prov:used records for an input: the IRI of the ontology it declares.
+
+    Never its path, which would publish the local folders of whoever ran the
+    derivation and would change from machine to machine. A file that declares
+    no ontology is identified by its content (an RFC 6920 ni: URI).
+    """
+    fmt = "turtle" if path.suffix.lower() in (".ttl", ".n3", ".nt", ".turtle") else "xml"
+    iris = sorted(s for s in set(Graph().parse(path, format=fmt).subjects(RDF.type, OWL.Ontology))
+                  if isinstance(s, URIRef))
+    if iris:
+        return iris
+    digest = base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest()).decode().rstrip("=")
+    return [URIRef(f"ni:///sha-256;{digest}")]
 
 
 def _load_input(work: Graph, path: Path) -> None:
@@ -108,14 +146,15 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
                  if "def/norma-o" not in str(s)), None)
     base = base or (f"{onto}/derived#" if onto else "https://w3id.org/norma-abox/derived#")
 
-    derived = Graph()
+    # Three parts, by what they depend on (see the module docstring).
+    deontic, ladder, cases = Graph(), Graph(), Graph()
     report = {}
 
     # ── stages 1 and 2: action negation and deontic closure ──────────────
     for name in STAGE12:
         res = run_rule(work, name)
         report[name] = len(res)
-        derived += res
+        deontic += res
         work += res              # the closure needs the negations, and
                                  # stage 3 needs the closure
 
@@ -126,7 +165,9 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
     payload = hashlib.sha256(
         ("".join(p.read_text(encoding="utf-8") for p in inputs) + RULE_SET_VERSION).encode()
     ).hexdigest()[:12]
-    activity = URIRef(f"{base}derivation_{payload}")
+    # One activity per part: their assumptions differ, and with a single IRI they
+    # would mix as soon as two parts are loaded together.
+    activity = {part: URIRef(f"{base}derivation_{payload}_{part}") for part in ("deontic", "ladder", "cases")}
 
     # ── stage 3a: defeat digraph, validity, ladder and labelling ─────────
     EX, CF, TM = NORMA.ExceptionDefeater, NORMA.ConflictDefeater, NORMA.TemporalDefeater
@@ -216,10 +257,15 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
     # the repealed one. A norm that has left the system does not come back,
     # whereas a norm merely disapplied by an exception is reinstated when the
     # exception falls. Under grounded semantics, a chain w1 repeals w2 repeals
-    # w3 would revive w3, which is false by default in law. The repealing norm
-    # must itself be in force, though: a norm not yet in force repeals nothing.
+    # w3 would revive w3, which is false by default in law (art. 2.2 of the
+    # Spanish Civil Code). Only a repealing norm NOT YET in force repeals
+    # nothing. One that was in force and has since been repealed, has expired
+    # or is marked superseded keeps the repeal it made: the repealed norm does
+    # not revive. A temporary displacement that should end with the displacing
+    # norm is a suspension, not a repeal, and is annotated as an exception.
+    not_yet = set(work.subjects(NORMA.hasNormStatus, NORMA.NotYetInForce))
     invalid = status_bad | {d["b"] for d in dfrs.values()
-                            if d["kind"] == TM and d["a"] not in status_bad}
+                            if d["kind"] == TM and d["a"] not in not_yet}
     valid = sorted(norms - invalid, key=str)
 
     # Defeating a Strict norm is an annotator contradiction, not a fact.
@@ -276,6 +322,7 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
             held = grown
 
     def emit_ordering(case, held):
+        derived = ladder if case is None else cases
         plays = role_players(case)
         derived_facts: set = set()
         if case is not None:
@@ -296,12 +343,22 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
             # valid, activated norms, the grounded labelling.
             lab = label_at(held)
             # An institutional fact whose rule ended up NOT applying stays in
-            # the case: the alternation grows and never undoes. It is reported,
-            # because a conclusion resting on it is suspect.
-            for te in sorted(derived_facts, key=str):
-                if not any(lab.get(n) == APPLICABLE
-                           for n in work.subjects(NORMA.establishesTrigger, te)):
-                    unsound_facts.append((ln(case), ln(te)))
+            # the case: the alternation grows and never undoes. A fact is
+            # FOUNDED if it is reached from the facts of the case through rules
+            # that apply in the final labelling, activated by founded facts;
+            # the rest are reported, because a conclusion resting on them is
+            # suspect. Asking only whether some rule that establishes the fact
+            # applies would miss a fact that supports itself, and those that
+            # depend on a suspect one. What a suspect fact does through DEFEAT
+            # (reinstating another rule, say) is not traced.
+            founded, new = set(held) - derived_facts, True
+            while new:
+                new = {te for n, st in lab.items() if st == APPLICABLE
+                       and (n not in trig or trig[n] & founded)
+                       for te in work.objects(n, NORMA.establishesTrigger)} - founded
+                founded |= new
+            for te in sorted(derived_facts - founded, key=str):
+                unsound_facts.append((ln(case), ln(te)))
             # A role assignment is asserted and never retracted, so it may sit in
             # a case citing a rule that does not apply there. Nothing is
             # derived: a warning is issued, as with institutional facts.
@@ -313,7 +370,7 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
         oid = URIRef(base + ("ordering_" + ln(case) if case is not None
                              else "ordering_static"))
         derived.add((oid, RDF.type, NORMAD.PrevalenceOrdering))
-        derived.add((oid, PROV.wasGeneratedBy, activity))
+        derived.add((oid, PROV.wasGeneratedBy, activity["ladder" if case is None else "cases"]))
         derived.add((oid, NORMAD.isAcyclic, Literal(not cyc, datatype=XSD.boolean)))
         derived.add((oid, NORMAD.stratumCount,
                      Literal(max(levels.values()) + 1 if levels else 0,
@@ -383,11 +440,11 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
     for A, y, C in sorted(cands - blocked, key=lambda t: tuple(str(x) for x in t)):
         wp = URIRef(base + "wp_" + hashlib.md5(
             (str(A) + str(y) + str(C)).encode()).hexdigest())
-        derived.add((wp, RDF.type, NORMA.WeakPermission))
-        derived.add((wp, NORMA.aboutAction, y))
-        derived.add((wp, NORMA.forAgent, A))
-        derived.add((wp, NORMA.inFactPattern, C))
-        derived.add((wp, PROV.wasGeneratedBy, activity))
+        cases.add((wp, RDF.type, NORMA.WeakPermission))
+        cases.add((wp, NORMA.aboutAction, y))
+        cases.add((wp, NORMA.forAgent, A))
+        cases.add((wp, NORMA.inFactPattern, C))
+        cases.add((wp, PROV.wasGeneratedBy, activity["cases"]))
 
     # ── stage 4: Hohfeldian positions from the closure ───────────────────
     for name in ("04a-position-duty.rq", "04b-position-privilege.rq",
@@ -404,7 +461,7 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
             report[name] = len(res)
         else:
             report[name] = len(res)
-        derived += res
+        deontic += res
         work += res              # 04c needs the positions, 04d the opposition
     # Every norm with a regulated action, not only those conferring a duty: a
     # privilege without a counterparty loses its no-right just as a duty loses
@@ -427,38 +484,53 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
     }
     for name, (prop, symmetric) in pairs.items():
         rows = {(r[0], r[1]) for r in work.query((RULES / name).read_text(encoding="utf-8"))}
-        emitted = len(derived)
+        emitted = len(deontic)
         for n1, n2 in rows:
-            derived.add((n1, prop, n2))
+            deontic.add((n1, prop, n2))
             if symmetric:          # all three are symmetric: both directions are materialised
-                derived.add((n2, prop, n1))
+                deontic.add((n2, prop, n1))
             if prop == NORMA.deonticallyContradicts:
                 # the superproperty is materialised too, so that a conflict
                 # query over the derived graph needs no reasoner
-                derived.add((n1, NORMA.deonticallyConflictsWith, n2))
-                derived.add((n2, NORMA.deonticallyConflictsWith, n1))
-        report[name] = len(derived) - emitted
+                deontic.add((n1, NORMA.deonticallyConflictsWith, n2))
+                deontic.add((n2, NORMA.deonticallyConflictsWith, n1))
+        report[name] = len(deontic) - emitted
 
     # ── provenance and assumptions ───────────────────────────────────────
-    derived.add((activity, RDF.type, NORMAD.DerivationActivity))
-    derived.add((activity, RDF.type, PROV.Activity))
-    derived.add((activity, NORMAD.ruleSetVersion, Literal(RULE_SET_VERSION)))
-    derived.add((activity, NORMAD.derivedGraph, Literal(base.rstrip("#"), datatype=XSD.anyURI)))
-    for p in inputs:
-        derived.add((activity, PROV.used, URIRef(p.resolve().as_uri())))
-    derived.add((activity, RDFS.label,
-                 Literal("Deontic closure and per-case weak permissions", lang="en")))
-    assumptions = [NORMAD.ClosedGraph, NORMAD.ClosedCaseDescription,
-                   NORMAD.DefeatConsidered, NORMAD.GroundedSemantics]
-    if list(work.subject_objects(NORMA.establishesTrigger)):
-        assumptions.append(NORMAD.InstitutionalFactsChained)
-    if silent_cp:
-        assumptions.append(NORMAD.OpenCounterparty)
-    for a in assumptions:
-        derived.add((activity, NORMAD.computedUnderAssumption, a))
-    if timestamp:
-        derived.add((activity, PROV.startedAtTime,
-                     Literal(datetime.now(timezone.utc).isoformat(), datatype=XSD.dateTime)))
+    # Each part has its own activity, with only the assumptions that part
+    # depends on, whether the files are read alone or loaded together.
+    #   deontic: the minted negations and the equivalences (set equality of
+    #            closures) read the graph as closed; the relations of 04c and
+    #            05a-c also read a missing counterparty permissively.
+    #   ladder:  a defeat not annotated is an edge that does not exist.
+    #   cases:   everything per case also reads the case description as
+    #            complete, takes defeat into account, under grounded semantics.
+    chained = bool(list(work.subject_objects(NORMA.establishesTrigger)))
+    parts = {
+        "deontic": [NORMAD.ClosedGraph] + ([NORMAD.OpenCounterparty] if silent_cp else []),
+        "ladder": [NORMAD.ClosedGraph],
+        "cases": [NORMAD.ClosedGraph, NORMAD.ClosedCaseDescription, NORMAD.DefeatConsidered,
+                  NORMAD.GroundedSemantics] + ([NORMAD.InstitutionalFactsChained] if chained else []),
+    }
+    started = Literal(datetime.now(timezone.utc).isoformat(), datatype=XSD.dateTime)
+    labels = {"deontic": "Deontic closure, Hohfeldian positions and relations between norms",
+              "ladder": "Static prevalence ladder",
+              "cases": "Applicability per case and weak permissions"}
+    used = [i for p in inputs for i in _input_iris(p)]
+    for part, g in (("deontic", deontic), ("ladder", ladder), ("cases", cases)):
+        act = activity[part]
+        g.add((act, RDF.type, NORMAD.DerivationActivity))
+        g.add((act, RDF.type, PROV.Activity))
+        g.add((act, NORMAD.ruleSetVersion, Literal(RULE_SET_VERSION)))
+        g.add((act, NORMAD.derivedGraph, Literal(f"{base.rstrip('#/')}/{part}", datatype=XSD.anyURI)))
+        for u in used:
+            g.add((act, PROV.used, u))
+        g.add((act, RDFS.label, Literal(labels[part], lang="en")))
+        for a in parts[part]:
+            g.add((act, NORMAD.computedUnderAssumption, a))
+        if timestamp:
+            g.add((act, PROV.startedAtTime, started))
+    derived = deontic + ladder + cases
 
     # ── norms left outside the closure ───────────────────────────────────
     # By TYPE, like `norms`: identifying by deonticId left a norm without that
@@ -468,7 +540,7 @@ def derive(abox_path: Path, timestamp: bool, base: str | None):
                and (n, RDF.type, NORMA.ConstitutiveRule) not in work]
     return (derived, report, abox_only, outside, activity, base, no_cp,
             invalid, static_cyc, void_attacks, unsound_facts, facts_chained,
-            unsound_roles)
+            unsound_roles, {"deontic": deontic, "ladder": ladder, "cases": cases})
 
 
 def main() -> None:
@@ -480,6 +552,8 @@ def main() -> None:
     p.add_argument("--timestamp", action="store_true",
                    help="include prov:startedAtTime; breaks byte-for-byte idempotence")
     p.add_argument("--base", default=None, help="base IRI for the derived individuals")
+    p.add_argument("--split", default=None, metavar="PREFIX",
+                   help="also write PREFIX.deontic.ttl, PREFIX.ladder.ttl and PREFIX.cases.ttl")
     a = p.parse_args()
 
     aboxes = [Path(x) for x in a.abox]
@@ -489,7 +563,7 @@ def main() -> None:
     abox = aboxes[0]
     (derived, report, abox_only, outside, activity, base, no_cp,
      invalid, static_cyc, void_attacks, unsound_facts,
-     facts_chained, unsound_roles) = derive(aboxes, a.timestamp, a.base)
+     facts_chained, unsound_roles, parts) = derive(aboxes, a.timestamp, a.base)
 
     out = Path(a.out) if a.out else abox.with_suffix(".derived.ttl")
     derived.bind("norma", NORMA); derived.bind("normad", NORMAD); derived.bind("prov", PROV)
@@ -497,6 +571,10 @@ def main() -> None:
     # Sorted N-Triples: byte-for-byte comparison for the idempotence tests
     nt = sorted(derived.serialize(format="nt").splitlines())
     out.with_suffix(".nt").write_text("\n".join(nt) + "\n", encoding="utf-8")
+    if a.split:
+        for part, g in parts.items():
+            g.bind("norma", NORMA); g.bind("normad", NORMAD); g.bind("prov", PROV)
+            Path(f"{a.split}.{part}.ttl").write_text(g.serialize(format="turtle"), encoding="utf-8")
 
     print(f"ABox: {abox}  ({abox_only} triples)")
     print(f"rule set: {RULE_SET_VERSION}   weak permission: per case, with defeat")
@@ -568,8 +646,8 @@ def main() -> None:
         print(f"[!] in {case}: role assignment {ra} cites {rule}, which is "
               f"{st} there; the assignment was asserted and is not retracted")
     for case, te in unsound_facts:
-        print(f"[!] in {case}: fact {te} stayed in the case but no rule "
-              f"establishing it turned out applicable")
+        print(f"[!] in {case}: fact {te} is suspect: it stayed in the case, but the rules "
+              f"that apply in the end do not lead to it from the facts of the case")
     if void_attacks:
         print(f"[!] {len(void_attacks)} defeat(s) against a Strict norm, without effect "
               f"(annotation contradiction): "
@@ -577,7 +655,8 @@ def main() -> None:
     if no_cp:
         print(f"[!] {len(no_cp)} norm(s) without norma:hasCounterparty: their position has NO "
               f"materialised correlative (no counterparty is invented): {[str(n).split('#')[-1] for n in no_cp]}")
-    print(f"  activity: {activity}")
+    for part, act in activity.items():
+        print(f"  activity ({part}): {act}")
     if outside:
         print(f"[!] {len(outside)} norm(s) without norma:LegalAction are left OUTSIDE the closure "
               f"(they only have the actionText shortcut): {[str(n).split('#')[-1] for n in outside]}")

@@ -4,8 +4,8 @@ Ships the ontology, the derivation module (normad), the reference rule set
 (deriv/) and the `norma` engine, so that a project can depend on an exact
 release of NORMA-O instead of copying its files:
 
-    pip install "norma-o @ git+https://github.com/sheyls/NORMA-O@v2.0.0"
-    norma annotation.ttl            # check, derive, bundle, report
+    pip install "norma-o @ git+https://github.com/sheyls/NORMA-O@v2.0.1"
+    norma annotation.ttl            # check, derive, report: build/<name>.graph|ladder|cases.ttl
 
 Annotations import NORMA-O by its published IRI
 (owl:imports <https://w3id.org/def/norma-o/2.0>). `load()` resolves that IRI,
@@ -21,9 +21,9 @@ from pathlib import Path
 from rdflib import Graph, URIRef
 from rdflib.namespace import OWL
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 ONTOLOGY_VERSION = "2.0"
-RULE_SET_VERSION = "norma-derivation/1.0"
+RULE_SET_VERSION = "norma-derivation/1.1"
 
 _HERE = Path(__file__).resolve().parent
 # Installed: the release files sit next to this file. From a source checkout:

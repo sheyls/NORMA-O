@@ -103,7 +103,7 @@ NORMA-O was developed following the **LOT (Linked Open Terms) methodology** for 
 | Conceptualisation | Conceptual model — classes, relations, controlled vocabularies |
 | Implementation | OWL 2 DL axiomatisation in Turtle and RDF/XML |
 | Publication | Persistent IRI (`w3id.org/def/norma-o`), WIDOCO HTML documentation via OnToology, Zenodo release with DOI |
-| Evaluation | SPARQL-based CQ evaluation against an EU AI Act ABox; in 2.0 also HermiT consistency and satisfiability checks, OOPS! pitfall scan and 140 automated derivation checks |
+| Evaluation | SPARQL-based CQ evaluation against an EU AI Act ABox; in 2.0 also HermiT consistency and satisfiability checks, OOPS! pitfall scan and 178 automated checks of the rule set and the engine |
 
 > **Reference:** Poveda-Villalón, M., Fernández-Izquierdo, A., Fernández-López, M., & García-Castro, R. (2022). LOT: An industrial oriented ontology engineering framework. *Engineering Applications of Artificial Intelligence*, 111, 104755. https://doi.org/10.1016/j.engappai.2022.104755
 
@@ -236,9 +236,21 @@ Recording assumptions makes each conclusion explainable: "this obligation does n
 
 ```bash
 pip install -r release/2.0.0/deriv/requirements.txt
-python release/2.0.0/deriv/derive.py my-norms.ttl my-cases.ttl -o derived.ttl
-python release/2.0.0/deriv/tests/check_deriv.py   # 140 checks
+python release/2.0.0/deriv/derive.py my-norms.ttl my-cases.ttl -o derived.ttl   # --split PREFIX for three parts
+python release/2.0.0/deriv/tests/check_engine.py  # 38 checks, no Java
+python release/2.0.0/deriv/tests/check_deriv.py   # 140 checks, needs owlready2 and Java
 ```
+
+The rule set needs rdflib 7.1 or later: rdflib 7.0.0 evaluates nested `FILTER NOT EXISTS` wrongly and yields false deontic equivalences, so `derive.py` refuses to run with it.
+
+**Release 2.0.1** changes the engine, the rule set and the output, not the ontology, the `normad` module or their IRIs:
+
+- **Repeal stands once made** (rule set `norma-derivation/1.1`). Only a repealing norm *not yet in force* repeals nothing. A repealing norm that has since expired or been superseded no longer revives the norm it repealed (art. 2.2 of the Spanish Civil Code); a displacement that should end with the displacing norm is a suspension, annotated as an exception.
+- **The output is split by what it depends on**: the annotation with what each norm entails by itself, the static ladder, and the cases, each with the assumptions it rests on (see below). The bundle is gone.
+- **One derivation activity per part**, so that the assumptions of the three files do not mix when they are loaded together, and `prov:used` records the IRI (or the hash) of each input, never a local path.
+- **Suspect facts are found by foundedness**: the engine warns of every institutional fact that cannot be reached from the facts of the case through rules that apply in the end, including facts that only support themselves (see the [known limitations](release/2.0.0/WHATS-NEW.md#9-known-limitations)).
+- **Grounded labelling in linear time**, O(V + E), cycles included, with the same results.
+- **rdflib 7.1 or later** is required.
 
 Other producers may derive the same conclusions with different tools; the `normad` vocabulary, not the rule set, is the part of the ontology. Section [5 of What's new](release/2.0.0/WHATS-NEW.md#5-what-can-now-be-derived) details what can be derived with an OWL reasoner alone and what needs the rule set.
 
@@ -247,10 +259,21 @@ Other producers may derive the same conclusions with different tools; the `norma
 A project that uses NORMA-O does not need to copy its files. It can install a pinned release as a Python package, which ships the ontology, the `normad` module, the rule set and the `norma` engine:
 
 ```bash
-pip install "norma-o @ git+https://github.com/sheyls/NORMA-O@v2.0.0"            # add [reason] for HermiT checks (needs Java)
-norma my-norms.ttl                  # check, derive, bundle and report; outputs in ./build
+pip install "norma-o @ git+https://github.com/sheyls/NORMA-O@v2.0.1"            # add [reason] for HermiT checks (needs Java)
+norma my-norms.ttl                  # check, derive and report; outputs in ./build
+norma my-norms.ttl --reason         # ...and check each output with HermiT
 norma check my-norms.ttl            # only check what the derivation needs
 ```
+
+`norma` writes three files per reading, each with its own `normad:DerivationActivity` and the assumptions it depends on:
+
+| File | Contents | Depends on |
+|---|---|---|
+| `build/my-norms.graph.ttl` | The annotation plus what each norm entails by itself: action negations, deontic closure, Hohfeldian positions, equivalence, contradiction and conflict between norms. The knowledge graph to query | Closed graph (for negations and equivalences); open counterparty, if some norm names none |
+| `build/my-norms.ladder.ttl` | The static prevalence ladder: the level of every norm (topological order of the defeat digraph) and the static cycles | Closed graph |
+| `build/my-norms.cases.ttl` | Per case: the applicability status, level and reach of every norm, the cycles, and the weak permissions | Also the closed case description, defeat, grounded semantics and, if used, counts-as chaining |
+
+The ladder and the cases import the graph by its IRI, and `build/catalog-v001.xml` maps that IRI to the file so that Protégé resolves it. The weak permissions are in the cases because each holds in one case and depends on defeat.
 
 The annotation imports NORMA-O by its published version IRI, never by a file path:
 
@@ -259,11 +282,13 @@ The annotation imports NORMA-O by its published version IRI, never by a file pat
     owl:imports <https://w3id.org/def/norma-o/2.0> .
 ```
 
-The engine warns if an annotation imports another version, and the bundles it writes import `https://w3id.org/def/norma-o/2.0` and `https://w3id.org/def/norma-o/deriv/1.0`. In Python, `norma_o.load()` parses an annotation and resolves those imports to the copies in the package, so it works offline and always with the installed version:
+The engine warns if an annotation imports another version, and the graph it writes imports `https://w3id.org/def/norma-o/2.0` and `https://w3id.org/def/norma-o/deriv/1.0`. In Python, `norma_o.load()` parses an annotation and resolves those imports to the copies in the package, so it works offline and always with the installed version:
 
 ```python
 import norma_o
-g = norma_o.load("my-norms.ttl")      # annotation + NORMA-O 2.0 (+ normad if imported)
+g = norma_o.load("my-norms.ttl")                       # annotation + NORMA-O 2.0 (+ normad if imported)
+kg = norma_o.load("build/my-norms.graph.ttl")          # annotation + closure, positions, relations
+cs = norma_o.load("build/my-norms.cases.ttl", "build/my-norms.graph.ttl")   # cases with the graph they import
 ```
 
 The package version follows the ontology version (2.0.x); fixes to the engine or rule set raise the patch number without changing the ontology or its IRIs.

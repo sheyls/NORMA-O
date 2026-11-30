@@ -1,8 +1,8 @@
-"""NORMA-O 2.0 engine: one hand-written annotation in, everything that follows from it out.
+"""NORMA-O 2.0 engine: one annotation in, everything that follows from it out.
 
 Part of the NORMA-O release, https://github.com/sheyls/NORMA-O (CC BY 4.0).
 
-    python engine.py path/to/annotation.ttl                 # check, derive, bundle, report
+    python engine.py path/to/annotation.ttl                 # check, derive, report
     python engine.py path/to/annotation.ttl --reason        # ...and check OWL consistency with HermiT
     python engine.py check path/to/annotation.ttl           # only check the annotation
 
@@ -14,20 +14,29 @@ passed with --variant NAME=FILE. The engine then, for each reading:
   check    reports what the derivation needs and is missing: an addressee and an
            action on every regulative norm (errors), a counterparty, a source,
            provenance, a review status, a binding force, cases (warnings)
-  derive   runs deriv/derive.py: deontic closure, Hohfeldian positions, deontic
-           relations, the prevalence ladder (topological order, cycles) and, per
-           case, institutional facts chained to a fixpoint, the applicability and
-           reach of every norm, and weak permissions
-  bundle   writes ONE file per reading: the annotation plus its derivation,
-           importing NORMA-O 2.0 and the derivation module by their published
-           version IRIs
-  reason   (with --reason; needs owlready2 and Java) loads ontology + bundle in
-           HermiT and reports whether they are consistent
+  derive   runs deriv/derive.py and writes THREE files per reading:
+             <name>.graph.ttl   the annotation plus what each norm entails by
+                                itself: action negations, deontic closure,
+                                Hohfeldian positions, norm-to-norm relations.
+                                Imports NORMA-O 2.0 and the derivation module
+                                by their published version IRIs. This is the
+                                knowledge graph to query.
+             <name>.ladder.ttl  the static prevalence ladder: levels (topological
+                                order) and static cycles
+             <name>.cases.ttl   per case: institutional facts chained to a
+                                fixpoint, the applicability, level and reach of
+                                every norm, cycles, and weak permissions
+           ladder and cases import the graph by its IRI (catalog-v001.xml maps
+           those IRIs to the files, for Protégé). Each file carries its
+           own normad:DerivationActivity with the assumptions it depends on.
+  reason   (with --reason; needs owlready2 and Java) loads the ontology, the
+           module and each file (ladder and cases with the graph they import)
+           in HermiT and reports whether they are consistent
   report   a review sheet (one row per norm) and the status of every norm in
            every case under every reading, with what each reading changes
 
 Everything is written to <annotation folder>/build/. The annotation file is
-never modified: as `normad:DerivationActivity` requires, a derived graph is
+never modified: as `normad:DerivationActivity` requires, what is derived is
 regenerated, never merged back into the annotation it was derived from.
 Requires rdflib (deriv/requirements.txt). Installed as a package
 (pip install "norma-o @ git+https://github.com/sheyls/NORMA-O@<tag>"), the
@@ -45,8 +54,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from rdflib import Graph, Namespace, URIRef
-from rdflib.namespace import OWL, RDF, RDFS
+from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib.namespace import OWL, RDF, RDFS, XSD
 
 HERE = Path(__file__).resolve().parent            # the release folder: ontology, module, deriv/
 PY = sys.executable
@@ -54,7 +63,7 @@ N = Namespace("https://w3id.org/def/norma-o#")
 ND = Namespace("https://w3id.org/def/norma-o/deriv#")
 GAP = Namespace("https://example.org/norma-gap#")   # optional project vocabulary for gaps, if present
 REG = ("Obligation", "Prohibition", "Permission", "Facultative", "Recommendation", "NegativeRecommendation")
-# Published IRIs of what this engine implements; the bundle imports the version IRIs.
+# Published IRIs of what this engine implements; the graph imports the version IRIs.
 NORMA_IRIS = {"https://w3id.org/def/norma-o", "https://w3id.org/def/norma-o/2.0"}
 DERIV_IRIS = {"https://w3id.org/def/norma-o/deriv", "https://w3id.org/def/norma-o/deriv/1.0"}
 IMPORTS = ("https://w3id.org/def/norma-o/2.0", "https://w3id.org/def/norma-o/deriv/1.0")
@@ -89,8 +98,9 @@ class Job:
     def stem(self, variant: Path | None = None) -> str:
         return self.ann.stem + (f"+{variant.stem}" if variant else "")
 
-    def derived(self, variant=None): return self.out / f"{self.stem(variant)}.derived.ttl"
-    def bundle(self, variant=None): return self.out / f"{self.stem(variant)}.bundle.ttl"
+    def graph(self, variant=None): return self.out / f"{self.stem(variant)}.graph.ttl"
+    def ladder(self, variant=None): return self.out / f"{self.stem(variant)}.ladder.ttl"
+    def cases(self, variant=None): return self.out / f"{self.stem(variant)}.cases.ttl"
     def readings(self): return [(None, None)] + list(self.variants.items())
 
 
@@ -144,68 +154,98 @@ def check(job: Job) -> bool:
 
 
 # ── derive ───────────────────────────────────────────────────────────────────
+def _header(g: Graph, iri: URIRef, header, imports) -> None:
+    """Replaces the owl:Ontology headers of g by one, iri, importing `imports`."""
+    for o in list(g.subjects(RDF.type, OWL.Ontology)):
+        g.remove((o, None, None))
+    g.add((iri, RDF.type, OWL.Ontology))
+    for p, o in header:                             # label, licence, seeAlso… carried over
+        g.add((iri, p, o))
+    for i in imports:                               # by IRI, never by a local path
+        g.add((iri, OWL.imports, URIRef(i)))
+
+
 def derive(job: Job) -> None:
+    catalog = []
     for name, var in job.readings():
         abox = job.ann
         if var is not None:                           # a reading = the annotation + its variant, in one input
             abox = job.out / f"{job.stem(var)}.abox.ttl"
             abox.write_text(job.ann.read_text(encoding="utf-8") + "\n" + var.read_text(encoding="utf-8"), encoding="utf-8")
-        out = job.derived(var)
-        r = subprocess.run([PY, str(HERE / "deriv" / "derive.py"), str(abox), "-o", str(out)], cwd=HERE,
-                           capture_output=True, text=True)
-        if r.returncode:
-            sys.exit(f"derive.py failed for «{name or 'base'}»:\n{r.stderr}")
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "part"
+            r = subprocess.run([PY, str(HERE / "deriv" / "derive.py"), str(abox), "-o", f"{tmp}/all.ttl",
+                                "--split", str(prefix)], cwd=HERE, capture_output=True, text=True)
+            if r.returncode:
+                sys.exit(f"derive.py failed for «{name or 'base'}»:\n{r.stderr or r.stdout}")
+            parts = {k: Graph().parse(f"{prefix}.{k}.ttl") for k in ("deontic", "ladder", "cases")}
         warn = [l[4:] for l in r.stdout.splitlines() if l.startswith("[!]")]
-        say("derive", f"{name or 'base reading'}: {rel(out)} ({len(Graph().parse(out))} triples)"
-                      + ("; derive.py warns: " + " | ".join(warn) if warn else ""))
 
-
-# ── bundle ───────────────────────────────────────────────────────────────────
-def bundle(job: Job) -> None:
-    for name, var in job.readings():
         g = Graph().parse(job.ann)
         if var is not None:
             g.parse(var)
-        g.parse(job.derived(var))
         onto = next(g.subjects(RDF.type, OWL.Ontology), None)
         header = [(p, o) for p, o in g.predicate_objects(onto) if p != OWL.imports] if onto is not None else []
-        for o in list(g.subjects(RDF.type, OWL.Ontology)):
-            g.remove((o, None, None))
         iri = URIRef((str(onto) if onto is not None else "https://example.org/" + job.ann.stem) + "/" + job.stem(var))
-        g.add((iri, RDF.type, OWL.Ontology))
-        for p, o in header:                         # label, licence, seeAlso… carried over
-            g.add((iri, p, o))
-        for i in IMPORTS:                           # by published IRI, never by a local path
-            g.add((iri, OWL.imports, URIRef(i)))
-        g.serialize(job.bundle(var), format="turtle")
-        say("bundle", f"{name or 'base reading'}: {rel(job.bundle(var))} ({len(g)} triples)")
+        g += parts["deontic"]
+        _header(g, iri, header, IMPORTS)
+        # Each activity names the graph it wrote: the ontology of the file it is in.
+        for h, name_ in ((g, iri), (parts["ladder"], f"{iri}/ladder"), (parts["cases"], f"{iri}/cases")):
+            for act in list(h.subjects(RDF.type, ND.DerivationActivity)):
+                h.set((act, ND.derivedGraph, Literal(str(name_), datatype=XSD.anyURI)))
+        files = [(job.graph(var), g)]
+        for k, path in (("ladder", job.ladder(var)), ("cases", job.cases(var))):
+            h = parts[k]
+            label = [(RDFS.label, Literal(f"{k} of {job.stem(var)}", lang="en"))]
+            _header(h, URIRef(f"{iri}/{k}"), label, [str(iri)])
+            files.append((path, h))
+        for path, h in files:
+            for prefix_, ns in (("norma", N), ("normad", ND)):
+                h.bind(prefix_, ns)
+            h.serialize(path, format="turtle")
+        catalog.append((str(iri), job.graph(var).name))
+        say("derive", f"{name or 'base reading'}: " + ", ".join(f"{rel(p)} ({len(h)} triples)" for p, h in files)
+                      + ("; derive.py warns: " + " | ".join(warn) if warn else ""))
+    # Protégé resolves the imports of ladder and cases through this catalog.
+    (job.out / "catalog-v001.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+        '<catalog prefer="public" xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">\n'
+        + "".join(f'    <uri name="{i}" uri="{f}"/>\n' for i, f in catalog)
+        + "</catalog>\n", encoding="utf-8")
 
 
 # ── reason ───────────────────────────────────────────────────────────────────
 def reason(job: Job) -> bool:
-    """Ontology + derivation module + bundle in HermiT, as deriv/tests/check_deriv.py does."""
+    """Ontology + derivation module + each file in HermiT, as deriv/tests/check_deriv.py does.
+
+    ladder and cases import the graph, so each is checked together with it.
+    """
     try:
         from owlready2 import OwlReadyInconsistentOntologyError, World, sync_reasoner
     except ImportError:
         say("reason", "skipped: needs owlready2 (pip install owlready2) and Java"); return True
     ok = True
     for name, var in job.readings():
-        g = Graph().parse(HERE / "norma-ontology-v2.ttl", format="turtle")
-        g.parse(HERE / "norma-o-deriv.ttl", format="turtle")
-        g.parse(job.bundle(var))
-        for t in list(g.triples((None, OWL.imports, None))):
-            g.remove(t)
-        fd, p = tempfile.mkstemp(suffix=".owl"); os.close(fd)
-        g.serialize(p, format="xml")
-        w = World(); w.get_ontology("file://" + p).load()
-        try:
-            sync_reasoner(w, debug=0, ignore_unsupported_datatypes=True)
-            say("reason", f"{name or 'base reading'}: consistent (HermiT, ontology + module + bundle)")
-        except OwlReadyInconsistentOntologyError:
-            ok = False
-            say("reason", f"{name or 'base reading'}: INCONSISTENT (HermiT)")
-        finally:
-            os.unlink(p)
+        for what, files in (("graph", [job.graph(var)]),
+                            ("ladder", [job.graph(var), job.ladder(var)]),
+                            ("cases", [job.graph(var), job.cases(var)])):
+            g = Graph().parse(HERE / "norma-ontology-v2.ttl", format="turtle")
+            g.parse(HERE / "norma-o-deriv.ttl", format="turtle")
+            for f in files:
+                g.parse(f)
+            for t in list(g.triples((None, OWL.imports, None))):
+                g.remove(t)
+            fd, p = tempfile.mkstemp(suffix=".owl"); os.close(fd)
+            g.serialize(p, format="xml")
+            w = World(); w.get_ontology("file://" + p).load()
+            try:
+                sync_reasoner(w, debug=0, ignore_unsupported_datatypes=True)
+                say("reason", f"{name or 'base reading'}: {what} consistent (HermiT)")
+            except OwlReadyInconsistentOntologyError:
+                ok = False
+                say("reason", f"{name or 'base reading'}: {what} INCONSISTENT (HermiT)")
+            finally:
+                os.unlink(p)
     return ok
 
 
@@ -256,7 +296,7 @@ def report(job: Job) -> None:
 
     per = {}
     for name, var in job.readings():
-        d = Graph().parse(job.derived(var))
+        d = Graph().parse(job.ladder(var)).parse(job.cases(var))
         st = {}
         for e, o in d.subject_objects(ND.inOrdering):
             c = d.value(o, ND.forFactPattern)
@@ -296,8 +336,6 @@ def run(job: Job, step: str = "all", with_reason: bool = False) -> bool:
         return ok
     if step in ("all", "derive"):
         derive(job)
-    if step in ("all", "bundle"):
-        bundle(job)
     if with_reason or step == "reason":
         ok &= reason(job)
     if step in ("all", "report"):
@@ -307,7 +345,7 @@ def run(job: Job, step: str = "all", with_reason: bool = False) -> bool:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("args", nargs="+", help="[step] annotation.ttl; step: all (default), check, derive, bundle, reason, report")
+    ap.add_argument("args", nargs="+", help="[step] annotation.ttl; step: all (default), check, derive, reason, report")
     ap.add_argument("--variant", action="append", default=[], metavar="NAME=FILE.ttl",
                     help="alternative reading (default: variant-*.ttl next to the annotation)")
     ap.add_argument("--reason", action="store_true", help="also check OWL consistency with HermiT (owlready2 + Java)")
@@ -315,6 +353,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     steps = {"all", "check", "derive", "bundle", "reason", "report"}
     step = next((x for x in a.args if x in steps), "all")
+    step = "derive" if step == "bundle" else step     # 2.0.0 name of the step
     ann = next((Path(x) for x in a.args if x not in steps), None)
     if ann is None:
         ap.error("give the annotation file")

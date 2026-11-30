@@ -13,7 +13,7 @@ to whom, and why.
 | Ontology IRI | `https://w3id.org/def/norma-o` |
 | Version IRI | `https://w3id.org/def/norma-o/2.0`, with `owl:priorVersion` `https://w3id.org/def/norma-o/1.0` |
 | Derivation module | `https://w3id.org/def/norma-o/deriv` (prefix `normad:`), version IRI `…/deriv/1.0` |
-| Reference rule set | `deriv/derive.py`, `RULE_SET_VERSION = "norma-derivation/1.0"` |
+| Reference rule set | `deriv/derive.py`, `RULE_SET_VERSION = "norma-derivation/1.1"` (since release 2.0.1; 1.0 in 2.0.0) |
 | Files | `norma-ontology-v2.ttl` / `.rdf`, `norma-o-deriv.ttl` / `.rdf` |
 
 **Contents**
@@ -442,12 +442,12 @@ on. Each `DerivationActivity` states them with `computedUnderAssumption`:
 
 | Assumption | Reading | Declared by the reference rule set |
 |---|---|---|
-| `ClosedGraph` | a norm absent from the graph is absent from the system | always |
-| `ClosedCaseDescription` | a condition the case is silent about does not hold | always |
-| `DefeatConsidered` | defeat relations were taken into account | always |
-| `GroundedSemantics` | defeat evaluated under Dung's grounded semantics | always |
-| `InstitutionalFactsChained` | facts established by applicable constitutive rules were fed back into the case | when the graph uses `establishesTrigger` |
-| `OpenCounterparty` | an unnamed counterparty is read as not disagreeing when norms or positions are compared | when some norm with an action names no counterparty |
+| `ClosedGraph` | a norm absent from the graph is absent from the system | always, in the three parts |
+| `ClosedCaseDescription` | a condition the case is silent about does not hold | always, in the cases |
+| `DefeatConsidered` | defeat relations were taken into account | always, in the cases |
+| `GroundedSemantics` | defeat evaluated under Dung's grounded semantics | always, in the cases |
+| `InstitutionalFactsChained` | facts established by applicable constitutive rules were fed back into the case | in the cases, when the graph uses `establishesTrigger` |
+| `OpenCounterparty` | an unnamed counterparty is read as not disagreeing when norms or positions are compared | in the deontic part, when some norm with an action names no counterparty |
 | `DefeatNotConsidered` | defeat relations were ignored | never (available to other producers) |
 | `ReinstatementNotComputed` | defeat applied one level deep, without reinstatement | never (available to other producers) |
 
@@ -455,9 +455,9 @@ on. Each `DerivationActivity` states them with `computedUnderAssumption`:
 
 | Kind | When |
 |---|---|
-| `SecondDegreeConflict` | conflict defeaters on the cycle cite **different** principles: the criteria themselves are unordered for that pair (Bobbio) |
-| `AnnotationContradiction` | conflict defeaters cite the **same** principle in opposite directions, which one principle cannot sustain |
-| `IrresolubleAntinomy` | the defeat cites no principle at all, typically a loop of exceptions |
+| `SecondDegreeConflict` | all the edges of the cycle are conflicts, and they cite **different** principles: the criteria themselves are unordered for that pair (Bobbio) |
+| `AnnotationContradiction` | all the edges of the cycle are conflicts, and they cite the **same** principle, which one principle cannot sustain |
+| `IrresolubleAntinomy` | any other cycle, typically a loop of exceptions; also one that mixes exceptions and conflicts, whatever principles it cites |
 
 ---
 
@@ -651,16 +651,20 @@ resolve or what looks wrong in the annotation:
 | `defeat(s) against a Strict norm` | an annotation contradiction; the defeat has no effect |
 | `norm(s) outside the system` | invalid norms (repealed, superseded or not yet in force) |
 | `role assignment … cites …, which is <status> there` | an asserted role assignment whose justifying rule does not apply in the case |
-| `fact … stayed in the case but no rule establishing it turned out applicable` | an institutional fact whose rule was later withdrawn |
+| `fact … is suspect` | an institutional fact that cannot be reached from the facts of the case through rules that apply in the final labelling: its rule was later withdrawn, it only supports itself, or it depends on another suspect fact |
 | `norm(s) without norma:hasCounterparty` | positions without a materialised correlative |
 | `norm(s) without norma:LegalAction` | norms left outside the closure because they only have `actionText` |
 
 ### 5.4 Provenance and reproducibility
 
-Each run is a `DerivationActivity` with `ruleSetVersion`, `derivedGraph`,
-`prov:used` for each input file and the assumptions of §4.3. Every ordering is
-linked to it with `prov:wasGeneratedBy`. The activity IRI is a hash of the
-inputs and the rule-set version.
+Each run records three `DerivationActivity` individuals, one per part
+(`deontic`, `ladder`, `cases`), each with `ruleSetVersion`, `derivedGraph`,
+`prov:used` for each input and only the assumptions of §4.3 that its part
+depends on, so the parts can be loaded together without mixing them. Every
+ordering and weak permission is linked to its activity with
+`prov:wasGeneratedBy`. The activity IRI is a hash of the inputs and the
+rule-set version, followed by the part. (In 2.0.0 one activity covered the
+whole run.)
 
 Two runs with the same rule-set version over the same input produce the same
 graph, byte for byte in the sorted `.nt` output. Any change to the output
@@ -802,6 +806,8 @@ pip install -r deriv/requirements.txt    # rdflib; owlready2 only for the checks
 python deriv/derive.py <abox.ttl> [<cases.ttl> …] [<rules.owl>] -o out.ttl
 #   --base <IRI>    base IRI for the derived individuals
 #   --timestamp     adds prov:startedAtTime (breaks byte-for-byte comparison)
+#   --split PREFIX  also writes PREFIX.deontic.ttl, PREFIX.ladder.ttl and
+#                   PREFIX.cases.ttl, whose union is out.ttl
 ```
 
 - **Inputs** may be given in any order and are recognised **by content, not by
@@ -812,9 +818,17 @@ python deriv/derive.py <abox.ttl> [<cases.ttl> …] [<rules.owl>] -o out.ttl
   N-Triples in `out.nt`. Without `-o`, the output goes next to the first input
   as `<input>.derived.ttl`.
 - **Base IRI**: by default, `<ABox ontology IRI>/derived#`.
-- `prov:used` records each input as an absolute `file:` URI. Bear this in mind
-  before publishing a derived graph.
-- Needs only `rdflib`. The ontology is found in the folder that contains
+- `prov:used` records the ontology IRI each input declares or, if it declares
+  none, its SHA-256 as an `ni:` URI. Since 2.0.1 it never records a local path.
+- `derivedGraph` is `<base>/<part>`; in the files the `norma` engine writes, it
+  is the ontology IRI of the file.
+- **Parts** (`--split`): `deontic` holds the negations, the closure, the
+  positions and the relations between norms; `ladder` the static ordering;
+  `cases` the orderings per case and the weak permissions. Each carries its own
+  derivation activity, with only the assumptions that part depends on. The
+  `norma` engine builds its `graph`, `ladder` and `cases` files from them.
+- Needs only `rdflib` 7.1 or later (7.0.0 evaluates nested `FILTER NOT EXISTS`
+  wrongly, and the script refuses to run with it). The ontology is found in the folder that contains
   `deriv/`; `NORMA_ONTOLOGY_DIR` points it elsewhere.
 
 ### 8.2 `deriv/tests/check_deriv.py` — 140 checks
@@ -846,6 +860,19 @@ the two serialisations isomorphic.
 | RDF | 1 | Turtle and RDF/XML serialisations isomorphic |
 | other | 5 | negations, idempotence, consistency of TBox + module + ABox + derived, integrity |
 
+### 8.3 `deriv/tests/check_engine.py` — 38 checks, no Java
+
+```bash
+python deriv/tests/check_engine.py
+```
+
+Since release 2.0.1. The worklist grounded labelling against the naive
+fixpoint on 2,000 random digraphs; repeal (rule set 1.1: a repealing norm
+later superseded does not revive what it repealed); the rdflib version and
+the exact equivalences of two fixtures; the three parts of `--split`, with one
+activity each and no local path; suspect institutional facts (seven cases);
+and the files the `norma` engine writes.
+
 The test fixtures double as worked examples: `test-abox.ttl`,
 `test-cycles.ttl`, `test-roles-art25.ttl`, `test-counts-as.ttl`,
 `test-silent-counterparty.ttl` and `test-unsound-role.ttl`.
@@ -854,6 +881,15 @@ The test fixtures double as worked examples: `test-abox.ttl`,
 
 ## 9. Known limitations
 
+- **Suspect facts are reported, not undone.** The report follows activation,
+  not defeat: a fact is not marked if it rests on a rule that applies only
+  because a suspect fact defeats the exception to that rule. Statuses that
+  depend on a suspect fact are not marked either.
+- **Typed edges of reified defeaters are not materialised.** A reasoner infers
+  `prevailsOver` from a reified defeater, and the typed subproperties only from
+  the shortcuts `isExceptionTo` and `supersedes`. The kind of a reified defeat
+  is read from the class of the `Defeater`; the evaluation does not use the
+  typed edges.
 - **Violation is not computable.** `sanction` is a literal, and
   contrary-to-duty obligations ("if O(x) is violated then O(y)") are not
   represented.
@@ -867,6 +903,12 @@ The test fixtures double as worked examples: `test-abox.ttl`,
 - **Every inference across norms joins on `LegalAction`**, and the ontology
   offers no mechanism for aligning actions across annotators.
 - **Role assignments are asserted, not derived** (§3.4).
+- **Time is not modelled.** Validity is a status, not an interval. Since
+  rule set 1.1 a repeal stands once made, even after the repealing norm is
+  superseded or expires; a temporary displacement that should end with the
+  displacing norm must be annotated as an exception (suspension), not as a
+  repeal. The three resolution principles do not by themselves fix the legal
+  effect (nullity, repeal, suspension or disapplication): the defeater type does.
 - **Counts-as chaining only grows.** A fact established by a rule that is later
   withdrawn stays in the case; it is reported, not undone.
 - **Article 25(2)**, which stops treating the original provider as a provider,
@@ -1059,4 +1101,4 @@ Namespace `normad:` = `https://w3id.org/def/norma-o/deriv#`.
 | `OpenCounterparty` | `Assumption` | An unnamed counterparty is read as not disagreeing. |
 | `SecondDegreeConflict` | `CycleKind` | Conflict defeaters on the cycle cite different principles. |
 | `AnnotationContradiction` | `CycleKind` | Conflict defeaters cite the same principle in opposite directions. |
-| `IrresolubleAntinomy` | `CycleKind` | The defeat cites no principle. |
+| `IrresolubleAntinomy` | `CycleKind` | The defeat cites no principle. The rule set also marks cycles that mix exceptions and conflicts (§4.4). |

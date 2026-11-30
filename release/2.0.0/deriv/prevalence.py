@@ -162,22 +162,36 @@ def grounded(nodes, edges, strict=frozenset()):
     falls. Conversely, a norm outside every cycle whose attackers are
     undecided is itself undecided. The label follows the fixpoint, not
     membership of a cycle.
+
+    Computed with a worklist in O(V + E), cycles included: each node keeps the
+    number of its attackers not yet withdrawn; a node whose count reaches zero
+    is in force, every node it attacks is withdrawn, and each withdrawal
+    decrements the counts of the nodes the withdrawn one attacks. Every node
+    and every edge is handled once. Whatever is never reached is undecided.
+    The result is the same least fixpoint as the naive iteration
+    (deriv/tests/check_engine.py compares both on random digraphs).
     """
     nodes = list(nodes)
-    edges = {(a, b) for a, b in edges if b not in strict}
-    att = _attackers(nodes, edges)
-    inf, wd = set(), set()
-    changed = True
-    while changed:                                      # monotone: only grows
-        changed = False
-        for n in nodes:
-            if n in inf or n in wd:
+    idx = set(nodes)
+    edges = {(a, b) for a, b in edges if b not in strict and a in idx and b in idx}
+    out = {n: [] for n in nodes}
+    left = {n: 0 for n in nodes}                        # attackers not yet withdrawn
+    for a, b in edges:
+        out[a].append(b)
+        left[b] += 1
+    label: dict = {}
+    todo = [n for n in nodes if left[n] == 0]           # unattacked: in force
+    for n in todo:
+        label[n] = APPLICABLE
+    while todo:
+        n = todo.pop()
+        for m in out[n]:                                # n in force withdraws m
+            if m in label:
                 continue
-            if att[n] <= wd:                            # all withdrawn, or none
-                inf.add(n)
-                changed = True
-            elif att[n] & inf:                          # some attacker in force
-                wd.add(n)
-                changed = True
-    return {n: APPLICABLE if n in inf else DEFEATED if n in wd else UNDECIDED
-            for n in nodes}
+            label[m] = DEFEATED
+            for k in out[m]:                            # m withdrawn: one attacker fewer
+                left[k] -= 1
+                if left[k] == 0 and k not in label:
+                    label[k] = APPLICABLE
+                    todo.append(k)
+    return {n: label.get(n, UNDECIDED) for n in nodes}
